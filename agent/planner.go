@@ -624,8 +624,10 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// which is better for caching; the cost is that if a single round grows long, the
 	// situation may be compressed by compaction (planner rounds are usually short — low
 	// risk). situational is spliced into input below.
-	// One envelope (one fresh nonce) per user message (#124, F3).
-	env := newDataEnvelope()
+	// One envelope per user message (#124, F3). Normally a fresh nonce per round;
+	// with ARTEX_STABLE_ENVELOPE on, a nonce stable across this task's rounds so an
+	// OpenAI-compatible endpoint can reuse the situational block's KV prefix.
+	env := newTaskDataEnvelope(taskID)
 	situational := plannerSituational(triggers, storeTriggerLookup(ts), tsx.graphOverviewDataFor(ctx, true), env)
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this

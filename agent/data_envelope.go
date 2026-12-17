@@ -1,11 +1,16 @@
 package agent
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"maps"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // Data envelope (#124, F3). Text derived from agent or target content (worker
@@ -43,6 +48,57 @@ func newDataEnvelope() dataEnvelope {
 	return dataEnvelope{nonce: hex.EncodeToString(b)}
 }
 
+// StableEnvelopeEnv is the opt-in switch for per-task stable envelope nonces.
+const StableEnvelopeEnv = "ARTEX_STABLE_ENVELOPE"
+
+// stableEnvelopeEnabled reports whether per-task stable envelope nonces are on
+// (ARTEX_STABLE_ENVELOPE=1/true/on/yes; default off). When off, the envelope
+// nonce is per-message random, as before. When on, a task's user-message nonce
+// is stable across the task's planner/worker rounds, so an OpenAI-compatible
+// endpoint doing automatic KV-prefix reuse (e.g. a local LM Studio model) can
+// skip re-prefilling the large situational block every round. The nonce stays
+// unguessable to the framed content (it is an HMAC under a per-process random
+// secret), so the anti-injection framing still holds; the only property traded
+// away is per-message rotation (defence in depth), which matters little for a
+// local model against an authorised target. Opt-in, so the secure default is
+// unchanged.
+func stableEnvelopeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(StableEnvelopeEnv))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// envelopeSecret is a per-process random key (generated once). Stable nonces are
+// derived from it, so they repeat within a process run but cannot be predicted
+// by the content being framed, and differ across process restarts.
+var envelopeSecret = sync.OnceValue(func() []byte {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	return b
+})
+
+// stableNonce derives a deterministic, unguessable nonce for label: HMAC-SHA256
+// over the per-process secret, truncated to the same width as a random nonce.
+func stableNonce(label string) string {
+	mac := hmac.New(sha256.New, envelopeSecret())
+	mac.Write([]byte(label))
+	return hex.EncodeToString(mac.Sum(nil))[:dataNonceBytes*2]
+}
+
+// newTaskDataEnvelope returns the envelope for a task-scoped user message. With
+// ARTEX_STABLE_ENVELOPE on and a positive taskID it uses a nonce that stays
+// stable across that task's rounds (cache-friendly); otherwise it falls back to
+// newDataEnvelope's per-message random nonce — so the default, and any call
+// without a real task id, keep today's behaviour exactly.
+func newTaskDataEnvelope(taskID int64) dataEnvelope {
+	if taskID <= 0 || !stableEnvelopeEnabled() {
+		return newDataEnvelope()
+	}
+	return dataEnvelope{nonce: stableNonce("task:" + strconv.FormatInt(taskID, 10))}
+}
+
 // intro explains the frame once per message, naming this message's nonce. It
 // describes the markers without spelling a complete one.
 func (e dataEnvelope) intro() string {
@@ -65,6 +121,13 @@ func frameLessonsBlock(block string) string {
 		return ""
 	}
 	env := newDataEnvelope()
+	if stableEnvelopeEnabled() {
+		// The lessons block sits in the planner/worker system prompt; a fresh nonce
+		// here would change the system prefix every round and defeat prefix reuse.
+		// Under the opt-in flag, hold it stable so the prefix matches whenever the
+		// lessons content is unchanged.
+		env = dataEnvelope{nonce: stableNonce("lessons")}
+	}
 	return env.intro() + "\n\n" + env.wrap("lessons", block)
 }
 

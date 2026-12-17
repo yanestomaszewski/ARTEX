@@ -39,6 +39,39 @@ services:
       - data:/app/data
       - keys:/app/keys
       - skills:/app/skills
+    environment:
+      # Prototype (branch feat/stable-envelope-cache): stable per-task envelope
+      # nonce so a local OpenAI-compatible model can reuse the KV-cache prefix of
+      # the situational block instead of re-prefilling it every round. Opt-in;
+      # remove this line to restore the per-message-random default.
+      ARTEX_STABLE_ENVELOPE: "1"
+
+  artex-runner:
+    # The base file gives the runner HOST binds for /app/data/tasks and
+    # /app/data/egress-audit. But this overlay puts the ENGINE's /app/data on the
+    # `data` named volume, so the runner (which creates the disposable worker and
+    # egress-proxy containers) must share THAT volume, not the host path. Otherwise
+    # the per-intent working directory the engine creates (/app/data/tasks/<id>/i<N>,
+    # bound into the worker as /workspace/i<N>) lives in the volume while the worker
+    # binds /workspace from the empty host path, so every tool exec fails the chdir
+    # with "exit 127" and no recon ever runs. Subpath mounts override the two base
+    # host binds by container path; the absolute ARTEX_HOST_* paths below are the
+    # bind SOURCE the runner hands to the Docker API when it spawns sibling
+    # worker/proxy containers (they must be daemon-side paths into the same volume).
+    volumes:
+      - type: volume
+        source: data
+        target: /app/data/tasks
+        volume:
+          subpath: tasks
+      - type: volume
+        source: data
+        target: /app/data/egress-audit
+        volume:
+          subpath: egress-audit
+    environment:
+      ARTEX_HOST_WORKSPACE_ROOT: /var/lib/docker/volumes/artex_data/_data/tasks
+      ARTEX_HOST_AUDIT_ROOT: /var/lib/docker/volumes/artex_data/_data/egress-audit
 
 volumes:
   data:
